@@ -72,9 +72,17 @@ h.finish("PLAYLIST TEST", async () => {
   await h.until(() => h.sentOp(4).length === 1, "join");
   h.voiceState(h.VC);
   await up("voice-token-1", 1);
+  assert(logged("🎬 Video is playing in the voice channel (the backup video, on a loop)"));
+  assert.deepStrictEqual([of("start")[0].job.pieces, of("start")[0].job.shuffle], [null, true]);
+  say("!video");
+  await h.until(
+    () => replies.some((r) => /^Video stream: playing for \d+s \(the backup video — The videos could not be used \(YouTube: YouTube asks this server to sign in\)\. Playing the backup video instead\.\)\. Source: the YouTube link in VIDEO_URL and 1 more\.$/.test(r)),
+    "!video says what plays, why, and where it comes from"
+  );
 
   // "!video reload": the stream stops, the list is prepared again, the stream comes back.
-  plan({ prepared: { count: 7, total: 9 } });
+  const PIECES = [1, 2, 3, 4, 5, 6, 7].map((n) => `/tmp/fake-piece-${n}.mkv`);
+  plan({ prepared: { count: 7, total: 9, file: PIECES[0], pieces: PIECES } });
   say("!video reload");
   await h.until(() => replies.some((r) => r.startsWith("Looking the videos up again.")), "reload reply");
   await h.until(() => of("stop").length === 1 && logged("🎬 Stopping the video (fetching the videos again)"), "stream stopped for the reload");
@@ -83,10 +91,14 @@ h.finish("PLAYLIST TEST", async () => {
   await h.until(() => of("start").length === 2, "stream started again without a new join");
   assert.strictEqual(h.sentOp(4).filter((p) => p.d.channel_id === null).length, 0, "the account never left the channel");
   await up("voice-token-1", 2);
+  assert.deepStrictEqual([of("start")[1].job.pieces, of("start")[1].job.shuffle], [PIECES, true], "the stream is given all the videos, to be shuffled");
+  assert(logged("🎬 Video is playing in the voice channel (7 videos, shuffled)"));
+  say("!video");
+  await h.until(() => replies.some((r) => /^Video stream: playing for \d+s \(7 videos, shuffled\)\. Source: /.test(r)), "!video names the playlist");
   assert.strictEqual(count("⚠️ Video:"), 0, "a reload is not counted as a failure");
 
   // A file kept from before.
-  plan({ prepared: { count: 7, total: 9, cached: true } });
+  plan({ prepared: { count: 7, total: 9, cached: true, file: PIECES[0], pieces: PIECES } });
   say("!video reload");
   await h.until(() => logged("🎬 7 videos are ready (3 MB, kept from before)"), "kept file noted");
   await h.until(() => of("start").length === 3, "and played");

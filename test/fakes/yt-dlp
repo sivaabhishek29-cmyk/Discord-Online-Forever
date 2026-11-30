@@ -3,6 +3,7 @@
 //   FAKE_YTDLP_LIST=file        JSON answer to "what is behind this link" (read on every call)
 //   FAKE_YTDLP_LIST_ERROR=text  …or the error to give instead
 //   FAKE_YTDLP_BAD=id,id        downloads of these videos fail, with FAKE_YTDLP_BAD_TEXT
+//   FAKE_YTDLP_OK_WITH=option   …unless this option is given
 //   FAKE_YTDLP_OLD=1            does not know --js-runtimes
 const fs = require("fs");
 const args = process.argv.slice(2);
@@ -17,7 +18,8 @@ if (args.includes("--dump-single-json")) {
   process.exit(0);
 }
 const id = new URL(link).searchParams.get("v");
-if ((process.env.FAKE_YTDLP_BAD || "").split(",").includes(id)) die(`ERROR: [youtube] ${id}: ${process.env.FAKE_YTDLP_BAD_TEXT || "Video unavailable"}`);
+const rescued = process.env.FAKE_YTDLP_OK_WITH && args.includes(process.env.FAKE_YTDLP_OK_WITH);
+if ((process.env.FAKE_YTDLP_BAD || "").split(",").includes(id) && !rescued) die(`ERROR: [youtube] ${id}: ${process.env.FAKE_YTDLP_BAD_TEXT || "Video unavailable"}`);
 const out = args[args.indexOf("-o") + 1];
 fs.writeFileSync(out.replace("%(ext)s", "f137.mp4.part"), "half a download, left behind");
 fs.writeFileSync(out.replace("%(ext)s", "mkv"), `video ${id}`);

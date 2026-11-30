@@ -63,10 +63,8 @@ const sizeOf = (file) => { try { return fs.statSync(file).size; } catch { return
 const remove = (file) => { try { fs.rmSync(file, { recursive: true, force: true }); } catch { /* ignore */ } };
 const span = (seconds) => (seconds >= 60 ? `${Math.floor(seconds / 60)}m ${Math.round(seconds % 60)}s` : `${Math.round(seconds)}s`);
 
-function cacheName(job, sources) {
-  const key = sources.length === 1 && !youtubeLink(sources[0])
-    ? [sources[0], job.height, job.fps, job.bitrate, "v1"]
-    : [...sources, job.height, job.fps, job.bitrate, job.maxMb, job.maxVideos, "p1"];
+function cacheName(job, source) {
+  const key = [source, job.height, job.fps, job.bitrate, "v1"];
   return `video-${crypto.createHash("sha1").update(key.join("|")).digest("hex").slice(0, 16)}`;
 }
 
@@ -138,7 +136,7 @@ async function ffmpegWorks() {
 // Files this worker made earlier for other videos or other settings are not needed.
 function dropOtherCaches(dir, keep) {
   for (const name of fs.readdirSync(dir)) {
-    if (/^video-[0-9a-f]{16}\.(mkv|mkv\.part|json)$/.test(name) && !name.startsWith(`${keep}.`)) remove(path.join(dir, name));
+    if (/^video-[0-9a-f]{16}\.(mkv|mkv\.part|json|d)$/.test(name) && !name.startsWith(`${keep}.`)) remove(path.join(dir, name));
   }
 }
 
@@ -148,7 +146,7 @@ const isUrl = (source) => /^https?:\/\//i.test(source);
 // One video (a file, or a direct link) → the file to stream. Keeps its shape.
 async function prepareOne(job, source, note) {
   fs.mkdirSync(job.cacheDir, { recursive: true });
-  const base = cacheName(job, [source]);
+  const base = cacheName(job, source);
   const file = path.join(job.cacheDir, `${base}.mkv`);
   dropOtherCaches(job.cacheDir, base);
   if (sizeOf(file) > 0) {
@@ -220,7 +218,7 @@ async function ytdlp(args, opts = {}) {
 
 // What yt-dlp said, in plain words. "blocked" = YouTube refuses this server as a whole.
 function youtubeProblem(result) {
-  if (result.missing) return { text: "yt-dlp (the YouTube downloader) is not installed on this server", blocked: true };
+  if (result.missing) return { text: "yt-dlp (the YouTube downloader) is not installed on this server", blocked: true, missing: true };
   const said = (result.errors.join(" | ") || result.tail || "").replace(/ERROR:\s*/g, "");
   if (/not a bot|Sign in to confirm you/i.test(said)) {
     return { text: "YouTube asks this server to sign in — it does that to many hosting servers", blocked: true };
@@ -265,10 +263,25 @@ async function listYoutube(link, limit) {
   return { title: Array.isArray(info.entries) ? clip(info.title || "", 60) : null, items };
 }
 
+// YouTube answers differently to its different apps. When the ones yt-dlp picks
+// are refused, these are tried once; if that works, they are used from then on.
+const OTHER_APPS = ["--extractor-args", "youtube:player_client=web_embedded,tv,web_safari,android_vr"];
+let otherApps = false;
+
 // Downloads one YouTube video into dir. Returns { file } or { problem }.
 async function download(item, dir, name, job) {
+  const got = await downloadWith(otherApps ? OTHER_APPS : [], item, dir, name, job);
+  if (!got.problem || !got.problem.blocked || got.problem.missing || otherApps) return got;
+  const again = await downloadWith(OTHER_APPS, item, dir, name, job);
+  if (again.problem) return got;
+  otherApps = true;
+  return again;
+}
+
+async function downloadWith(extra, item, dir, name, job) {
   const result = await ytdlp(
     [
+      ...extra,
       "--no-playlist", "--no-warnings", "--no-progress",
       "-S", `res:${Math.round(job.height)}`, // no bigger than the stream needs
       "--merge-output-format", "mkv",
@@ -304,7 +317,7 @@ async function look(source) {
 }
 
 // One video → a piece with the same picture size, frame rate and sound format
-// as every other piece, so that they can be joined without re-encoding. The
+// as every other piece, so that they can be played back to back as they are. The
 // picture is fitted into a 16:9 frame; what does not fill it gets black bars.
 async function makePiece(source, piece, job, room) {
   const seen = await look(source);
@@ -347,18 +360,33 @@ function freeSpace(dir) {
   }
 }
 
-// Several videos, or anything from YouTube → one joined file, played in order.
+// Several videos, or anything from YouTube → one prepared piece per video, in a
+// folder. They are played from there in any order (see playOrder).
 async function preparePlaylist(job, sources) {
   fs.mkdirSync(job.cacheDir, { recursive: true });
-  const base = cacheName(job, sources);
-  const file = path.join(job.cacheDir, `${base}.mkv`);
-  const noteFile = path.join(job.cacheDir, `${base}.json`);
+  // The folder only depends on the picture settings, so that a changed playlist
+  // keeps the videos it already has.
+  const base = `video-${crypto.createHash("sha1").update([job.height, job.fps, job.bitrate, "p2"].join("|")).digest("hex").slice(0, 16)}`;
+  const folder = path.join(job.cacheDir, `${base}.d`);
+  const noteFile = path.join(folder, "list.json");
   const work = job.workDir || path.join(os.tmpdir(), "dof-video-work");
   dropOtherCaches(job.cacheDir, base);
-  remove(`${file}.part`);
-  let kept = null; // what the file from an earlier run holds
-  try { if (sizeOf(file) > 0) kept = JSON.parse(fs.readFileSync(noteFile, "utf8")); } catch { /* no usable file */ }
-  const useKept = (why) => send({ type: "prepared", file, size: sizeOf(file), cached: true, count: kept.count, total: kept.total, why });
+  fs.mkdirSync(folder, { recursive: true });
+  for (const name of fs.readdirSync(folder)) if (name.endsWith(".part")) remove(path.join(folder, name));
+  const pieceOf = (key) => path.join(folder, `p-${crypto.createHash("sha1").update(key).digest("hex").slice(0, 16)}.mkv`);
+  // What an earlier run left: [{ key, title, size, cut }], files checked.
+  let kept = [];
+  try { kept = JSON.parse(fs.readFileSync(noteFile, "utf8")).pieces.filter((k) => k && k.key && sizeOf(pieceOf(k.key)) > 0); } catch { /* nothing usable */ }
+  const done = (list, total, more) =>
+    send({
+      type: "prepared",
+      file: pieceOf(list[0].key),
+      pieces: list.map((k) => pieceOf(k.key)),
+      size: list.reduce((sum, k) => sum + sizeOf(pieceOf(k.key)), 0),
+      count: list.length,
+      total,
+      ...more,
+    });
 
   if (!(await ffmpegWorks())) return;
   const maxVideos = Math.max(1, Math.round(job.maxVideos || 50));
@@ -394,52 +422,63 @@ async function preparePlaylist(job, sources) {
     await say(`Only the first ${maxVideos} videos are used (VIDEO_MAX_VIDEOS)`);
     items.length = maxVideos;
   }
-  const wanted = items.map((i) => i.key);
-  if (kept && items.length && JSON.stringify(kept.wanted) === JSON.stringify(wanted)) return useKept();
   if (!items.length) {
-    if (kept) {
+    if (kept.length) {
       await say("The videos could not be looked up now; playing the ones kept from before.");
-      return useKept();
+      return done(kept, kept.length, { cached: true });
     }
     return useBackup(job, problems[0] || "no video was found");
   }
 
-  // 2. Room. The pieces and the joined file exist side by side for a moment.
-  let room = Math.max(20, job.maxMb || 300) * 1048576;
-  remove(work);
-  fs.mkdirSync(work, { recursive: true });
-  const sameDisk = (() => { try { return fs.statSync(work).dev === fs.statSync(job.cacheDir).dev; } catch { return true; } })();
-  const free = Math.min(
-    sameDisk ? (freeSpace(work) + sizeOf(file)) * 0.45 : freeSpace(work) * 0.6,
-    (freeSpace(job.cacheDir) + sizeOf(file)) * 0.9
-  );
+  // 2. Room. Videos that are no longer wanted go first.
+  const wantedKeys = new Set(items.map((i) => i.key));
+  for (const name of fs.readdirSync(folder)) {
+    if (/^p-[0-9a-f]{16}\.mkv$/.test(name) && ![...wantedKeys].some((key) => pieceOf(key).endsWith(name))) remove(path.join(folder, name));
+  }
+  kept = kept.filter((k) => wantedKeys.has(k.key));
+  const keptBytes = kept.reduce((sum, k) => sum + sizeOf(pieceOf(k.key)), 0);
+  let room = Math.max(20, job.maxMb || 400) * 1048576;
+  const free = (freeSpace(folder) + keptBytes) * 0.7;
   if (free < room) {
     room = free;
     await say(`⚠️ Little free disk space: the videos are limited to ${mb(room)} MB together`);
   }
 
   // 3. One piece per video.
-  await say(`Preparing ${items.length} video${items.length === 1 ? "" : "s"} (${job.height}p, ${job.fps} fps). This can take a while…`);
+  remove(work);
+  fs.mkdirSync(work, { recursive: true });
   const started = Date.now();
   let now = "";
   let lastBytes = -1;
   let ticks = 0;
-  const dirBytes = () => { try { return fs.readdirSync(work).reduce((sum, f) => sum + sizeOf(path.join(work, f)), 0) + sizeOf(`${file}.part`); } catch { return 0; } };
+  const folderBytes = (dir) => { try { return fs.readdirSync(dir).reduce((sum, f) => sum + sizeOf(path.join(dir, f)), 0); } catch { return 0; } };
   const progress = setInterval(() => {
-    const bytes = dirBytes();
+    const bytes = folderBytes(work) + folderBytes(folder);
     if (bytes !== lastBytes) send({ type: "alive" }); // something is still moving
     lastBytes = bytes;
-    if (++ticks % 2 === 0) say(`Still preparing… ${now} (${Math.round((Date.now() - started) / 1000)}s so far)`);
+    if (++ticks % 2 === 0 && now) say(`Still preparing… ${now} (${Math.round((Date.now() - started) / 1000)}s so far)`);
   }, 30000);
-  const pieces = [];
+  const ready = []; // { key, title, size, cut }
+  const save = () => { try { fs.writeFileSync(noteFile, JSON.stringify({ pieces: ready })); } catch { /* only costs a rebuild next time */ } };
   let used = 0;
+  let fetched = 0;
   let refusals = 0;
+  let refusing = false;
   let stoppedAt = null;
+  const todo = items.filter((i) => !kept.some((k) => k.key === i.key && !k.cut)).length;
+  if (todo) await say(`Preparing ${todo}${kept.length ? " more" : ""} video${todo === 1 ? "" : "s"} (${job.height}p, ${job.fps} fps). This can take a while…`);
   try {
     for (let n = 0; n < items.length; n++) {
       const item = items[n];
       const label = `Video ${n + 1} of ${items.length}`;
       if (room - used < 3 * 1048576) { stoppedAt = n; break; }
+      const old = kept.find((k) => k.key === item.key);
+      if (old && !old.cut && sizeOf(pieceOf(item.key)) <= room - used) {
+        ready.push({ ...old, size: sizeOf(pieceOf(item.key)) });
+        used += sizeOf(pieceOf(item.key));
+        continue;
+      }
+      if (refusing && item.kind === "youtube") continue; // only what is already here
       if (item.skip) { await say(`⚠️ ${label} left out ("${item.title}"): ${item.skip}`); continue; }
       if (item.seconds && item.seconds > MAX_VIDEO_MINUTES * 60) {
         await say(`⚠️ ${label} left out ("${item.title}"): it is longer than ${MAX_VIDEO_MINUTES} minutes`);
@@ -454,17 +493,17 @@ async function preparePlaylist(job, sources) {
           problems.push(`YouTube: ${got.problem.text}`);
           await say(`⚠️ ${label} left out ("${item.title}"): ${got.problem.text}`);
           refusals = got.problem.blocked ? refusals + 1 : 0;
-          if (refusals >= 3 || (got.problem.blocked && !pieces.length)) {
+          if (refusals >= 3 || (got.problem.blocked && !fetched)) {
+            refusing = true;
             await say("⚠️ YouTube is refusing this server; not asking for the other videos.");
-            break;
           }
           continue;
         }
         refusals = 0;
         source = got.file;
       }
-      const piece = path.join(work, `piece-${String(n + 1).padStart(3, "0")}.mkv`);
-      const made = await makePiece(source, piece, job, room - used);
+      const piece = pieceOf(item.key);
+      const made = await makePiece(source, `${piece}.part`, job, room - used);
       if (item.kind === "youtube") remove(source);
       if (ending) return;
       if (made.problem) {
@@ -472,49 +511,21 @@ async function preparePlaylist(job, sources) {
         await say(`⚠️ ${label} left out ("${item.title}"): ${made.problem}`);
         continue;
       }
+      fs.renameSync(`${piece}.part`, piece);
       const cut = made.size > room - used - 524288; // ffmpeg stopped at the size limit
-      pieces.push(piece);
+      ready.push({ key: item.key, title: item.title, size: made.size, cut });
       used += made.size;
+      fetched++;
+      save();
       await send({ type: "alive" });
       await say(`${label} is ready: "${item.title}" (${mb(made.size)} MB${cut ? ", cut short: the size limit is reached" : ""})`);
     }
     if (stoppedAt !== null) {
       await say(`⚠️ The size limit (${mb(room)} MB) is reached: videos ${stoppedAt + 1} to ${items.length} are left out. A bigger VIDEO_MAX_MB allows more, if the server has the disk space.`);
     }
-
-    if (!pieces.length) {
-      clearInterval(progress);
-      remove(work);
-      if (kept) {
-        await say("None of the videos could be fetched now; playing the ones kept from before.");
-        return useKept();
-      }
-      return useBackup(job, problems[0] || "none of the videos could be used");
-    }
-
-    // 4. Join the pieces (no re-encoding).
-    now = "joining the videos";
-    remove(file);
-    remove(noteFile);
-    const part = `${file}.part`;
-    if (pieces.length === 1 && sameDisk) {
-      fs.renameSync(pieces[0], part);
-    } else {
-      const list = path.join(work, "list.txt");
-      fs.writeFileSync(list, pieces.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join("\n"));
-      const joined = await run(FFMPEG, [
-        "-y", "-loglevel", "error", "-nostats", "-f", "concat", "-safe", "0", "-i", list,
-        "-map", "0:v:0", "-map", "0:a:0", "-c", "copy", "-f", "matroska", part,
-      ]);
-      if (joined.code !== 0 || !sizeOf(part)) {
-        remove(part);
-        return fail(`The videos could not be joined (${joined.tail || `ffmpeg exit ${joined.code}`})`);
-      }
-    }
-    fs.renameSync(part, file);
-    const size = sizeOf(file);
-    try { fs.writeFileSync(noteFile, JSON.stringify({ wanted, count: pieces.length, total: items.length })); } catch { /* only costs a rebuild next time */ }
-    await send({ type: "prepared", file, size, seconds: Math.round((Date.now() - started) / 1000), count: pieces.length, total: items.length });
+    save();
+    if (!ready.length) return useBackup(job, problems[0] || "none of the videos could be used");
+    await done(ready, items.length, fetched ? { seconds: Math.round((Date.now() - started) / 1000) } : { cached: true });
   } finally {
     clearInterval(progress);
     remove(work);
@@ -543,8 +554,41 @@ let streamer = null;
 let abort = null;
 const timers = [];
 
+let listFile = null;
+
+// What ffmpeg is to read: the one file, or — for several videos — a long list
+// of them. With shuffle every round through the videos is in a new random
+// order, and a round never starts with the video the last one ended on.
+function playOrder(job) {
+  const pieces = (job.pieces || []).filter((p) => sizeOf(p) > 0);
+  if (pieces.length < 2) return { input: pieces[0] || job.file };
+  // Enough rounds for days of playing; ffmpeg starts the list again after that.
+  const rounds = Math.max(1, Math.min(2000, Math.ceil(20000 / pieces.length)));
+  const lines = [];
+  let last = null;
+  for (let r = 0; r < rounds; r++) {
+    const order = pieces.slice();
+    if (job.shuffle) {
+      for (let i = order.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [order[i], order[j]] = [order[j], order[i]];
+      }
+      if (order[0] === last) {
+        const j = 1 + Math.floor(Math.random() * (order.length - 1));
+        [order[0], order[j]] = [order[j], order[0]];
+      }
+    }
+    for (const p of order) lines.push(`file '${p.replace(/'/g, "'\\''")}'`);
+    last = order[order.length - 1];
+  }
+  listFile = path.join(os.tmpdir(), `dof-video-order-${process.pid}.txt`);
+  fs.writeFileSync(listFile, lines.join("\n"));
+  return { input: listFile, list: true, count: pieces.length };
+}
+
 function cleanup() {
   for (const t of timers) clearInterval(t);
+  if (listFile) remove(listFile);
   for (const kid of kids) { try { kid.kill("SIGKILL"); } catch { /* ignore */ } }
   try { if (abort) abort.abort(new Error("stopped")); } catch { /* ignore */ }
   try { if (streamer && streamer.voiceConnection && streamer.voiceConnection.streamConnection) streamer.stopStream(); } catch { /* ignore */ }
@@ -643,13 +687,15 @@ async function start(job) {
     return conn;
   };
 
+  const order = playOrder(job);
+  if (order.list) say(`Playing ${order.count} videos, ${job.shuffle ? "in a new random order every round" : "in order"}`);
   const prepared = lib.prepareStream(
-    job.file,
+    order.input,
     {
       // The file was made for this: it is sent as it is, which costs almost no CPU.
       noTranscoding: true,
       includeAudio: false, // audio is added by the flags below, without the library's volume control
-      customInputOptions: ["-stream_loop", "-1"], // play it again, forever
+      customInputOptions: ["-stream_loop", "-1", ...(order.list ? ["-f", "concat", "-safe", "0"] : [])], // again and again, forever
       customFfmpegFlags: ["-bsf:v", "h264_mp4toannexb", "-map", "0:a:0?", "-c:a", "copy"],
       logLevel: "warning",
     },
@@ -657,7 +703,11 @@ async function start(job) {
   );
   let ffmpegLines = 0;
   if (prepared.command && prepared.command.on) {
-    prepared.command.on("stderr", (line) => { if (ffmpegLines++ < 10) say(`ffmpeg: ${line}`); });
+    prepared.command.on("stderr", (line) => {
+      // Said at the seam between two videos; harmless.
+      if (/Multiple keyframes with same PTS|Last message repeated|Seek to start failed|Illegal seek/.test(line)) return;
+      if (ffmpegLines++ < 10) say(`ffmpeg: ${line}`);
+    });
   }
   Promise.resolve(prepared.promise).then(
     () => fail("ffmpeg stopped sending the video"),

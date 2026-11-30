@@ -136,6 +136,43 @@ async function failing(env, drive, expected, fatal = false) {
   assert(w.of("log").some((m) => m.text === "FAKE voice.stop"), "the media connection is closed");
   assert.strictEqual(w.of("error").length, 0);
 
+  // --- several videos: the playing order -------------------------------------------
+  const clips = ["a", "b", "c", "d"].map((n) => path.join(dir, `piece-${n}.mkv`));
+  for (const c of clips) fs.writeFileSync(c, "a prepared video");
+  const order = async (job) => {
+    const x = worker();
+    x.proc.send({ ...START, ...job });
+    await x.until(() => x.of("log").some((m) => m.text.startsWith("FAKE prepareStream")), "stream prepared");
+    const p = JSON.parse(x.of("log").find((m) => m.text.startsWith("FAKE prepareStream")).text.replace("FAKE prepareStream ", ""));
+    const list = fs.existsSync(p.input) && p.input.endsWith(".txt") ? fs.readFileSync(p.input, "utf8").split("\n").map((l) => /^file '(.*)'$/.exec(l)[1]) : null;
+    x.proc.send({ type: "stop" });
+    await x.exited;
+    return { input: p.input, options: p.options, list, logs: x.of("log").map((m) => m.text) };
+  };
+  const rounds = (list) => Array.from({ length: list.length / clips.length }, (_, i) => list.slice(i * clips.length, (i + 1) * clips.length));
+
+  let o = await order({ file: clips[0], pieces: clips, shuffle: true });
+  assert.deepStrictEqual(o.options.customInputOptions, ["-stream_loop", "-1", "-f", "concat", "-safe", "0"], "ffmpeg reads a list of files");
+  assert(o.logs.includes("Playing 4 videos, in a new random order every round"));
+  assert.strictEqual(o.list.length, 2000 * clips.length, "a list long enough for days");
+  assert(rounds(o.list).every((r) => [...r].sort().join() === clips.join()), "every round plays every video exactly once");
+  assert(o.list.every((f, i) => i === 0 || f !== o.list[i - 1]), "never the same video twice in a row, also not where two rounds meet");
+  assert(new Set(rounds(o.list).map((r) => r.join())).size > 10, "the rounds differ from each other");
+  assert(!fs.existsSync(o.input), "the list is removed when the stream ends");
+  const again = await order({ file: clips[0], pieces: clips, shuffle: true });
+  assert.notDeepStrictEqual(again.list.slice(0, 40), o.list.slice(0, 40), "a new order at every start");
+
+  o = await order({ file: clips[0], pieces: clips, shuffle: false });
+  assert(rounds(o.list).every((r) => r.join() === clips.join()), "without shuffle: playlist order");
+  assert(o.logs.includes("Playing 4 videos, in order"));
+
+  // A video whose file is gone is left out; one video alone needs no list.
+  o = await order({ file: clips[0], pieces: [clips[0], path.join(dir, "gone.mkv"), clips[2]], shuffle: true });
+  assert.deepStrictEqual([...new Set(o.list)].sort(), [clips[0], clips[2]]);
+  o = await order({ file: clips[1], pieces: [clips[1]], shuffle: true });
+  assert.strictEqual(o.input, clips[1]);
+  assert.deepStrictEqual(o.options.customInputOptions, ["-stream_loop", "-1"]);
+
   const up = async (x) => {
     await x.until(() => x.of("op").length === 3, "stream asked for");
     x.proc.send({ type: "gateway", t: "STREAM_CREATE", d: { stream_key: KEY, rtc_server_id: "9" } });

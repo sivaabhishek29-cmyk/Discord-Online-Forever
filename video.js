@@ -18,7 +18,7 @@ function gap(ms) {
 
 // opts:
 //   wanted()        → true while the video should be shown
-//   job             → { sources, backup, cacheDir, height, fps, bitrate, maxMb, maxVideos }
+//   job             → { sources, backup, shuffle, cacheDir, height, fps, bitrate, maxMb, maxVideos }
 //   sendOp(op, d)   → pass a gateway message from the worker on to Discord
 //   refreshVoice()  → leave and rejoin the channel to get fresh media-server details
 //   onGiveUp(text)  → called once when it stops trying
@@ -39,6 +39,9 @@ function createVideo(opts) {
   const tickEvery = opts.tickEvery || 5000;
 
   let file = null; // the prepared video, once it exists
+  let pieces = null; // several prepared videos: their files, in playlist order
+  let what = "the video"; // for the status line: what is playing
+  let note = null; // why something else than asked for is playing
   let ctx = null; // where the account is in voice right now (null = not in voice)
   let child = null;
   let job = null; // "prepare" | "stream"
@@ -126,20 +129,30 @@ function createVideo(opts) {
     if (!m || typeof m !== "object") return;
     if (m.type === "log") {
       log(`🎬 ${m.text}`);
-      if (m.alert) alert(`🎬 ${m.text}`);
+      if (m.alert) {
+        note = m.text.replace(/^⚠️\s*/, "");
+        alert(`🎬 ${m.text}`);
+      }
     } else if (m.type === "op") {
       if (job === "stream" && !stopping) opts.sendOp(m.op, m.d);
       // While stopping, only "end the stream" is still passed on.
       else if (job === "stream" && m.op === 19) opts.sendOp(m.op, m.d);
     } else if (m.type === "prepared") {
       file = m.file;
+      pieces = Array.isArray(m.pieces) && m.pieces.length > 1 ? m.pieces : null;
+      if (!m.backup) note = null;
+      what = m.backup
+        ? "the backup video"
+        : pieces
+          ? `${pieces.length} videos${opts.job.shuffle ? ", shuffled" : ", in order"}`
+          : m.count ? "1 video" : "the video";
       const size = `${(m.size / 1048576).toFixed(0)} MB`;
-      const what = m.count ? `${m.count} video${m.count === 1 ? "" : "s"}` : m.backup ? "Backup video" : "Video";
+      const label = m.count ? `${m.count} video${m.count === 1 ? "" : "s"}` : m.backup ? "Backup video" : "Video";
       const left = m.count && m.total > m.count ? ` — ${m.total - m.count} left out, see above` : "";
       log(
         m.cached
-          ? `🎬 ${m.count ? `${what} are` : `${what} file is`} ready (${size}, kept from before)`
-          : `🎬 ${what} prepared in ${gap((m.seconds || 0) * 1000)} (${size})${left}`
+          ? `🎬 ${m.count ? `${label} ${m.count === 1 ? "is" : "are"}` : `${label} file is`} ready (${size}, kept from before)${left}`
+          : `🎬 ${label} prepared in ${gap((m.seconds || 0) * 1000)} (${size})${left}`
       );
     } else if (m.type === "state" && m.state === "voice") {
       reached = "voice";
@@ -151,7 +164,7 @@ function createVideo(opts) {
       phase = "playing";
       playingSince = now();
       lastAlive = now();
-      log("🎬 Video is playing in the voice channel (on a loop)");
+      log(`🎬 Video is playing in the voice channel (${pieces ? what : what === "the backup video" ? "the backup video, on a loop" : "on a loop"})`);
       if (!announced) {
         announced = true;
         alert("🎬 The video stream is live in the voice channel.");
@@ -289,6 +302,8 @@ function createVideo(opts) {
     spawnWorker("stream", {
       type: "start",
       file,
+      pieces,
+      shuffle: !!opts.job.shuffle,
       userId: ctx.userId,
       guildId: ctx.guildId,
       channelId: ctx.channelId,
@@ -350,6 +365,7 @@ function createVideo(opts) {
     // The stream pauses while that is done.
     reload() {
       file = null;
+      pieces = null;
       gaveUp = null;
       failures = 0;
       nextTryAt = 0;
@@ -373,7 +389,10 @@ function createVideo(opts) {
     status() {
       if (!opts.wanted()) return "off";
       if (gaveUp) return `switched off after errors (${gaveUp})`;
-      if (phase === "playing" && child) return `playing for ${gap(now() - playingSince)}`;
+      if (phase === "playing" && child) {
+        const extra = [what === "the video" ? null : what, note].filter(Boolean).join(" — ");
+        return `playing for ${gap(now() - playingSince)}${extra ? ` (${extra})` : ""}`;
+      }
       if (phase === "preparing") return `preparing the video file (${gap(now() - startedAt)} so far)`;
       if (phase === "connecting") return "connecting to Discord";
       if (phase === "waiting") return `waiting ${gap(nextTryAt - now())} before trying again (${lastError ? lastError.text : "error"})`;
