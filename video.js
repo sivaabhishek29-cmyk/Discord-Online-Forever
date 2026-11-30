@@ -18,7 +18,7 @@ function gap(ms) {
 
 // opts:
 //   wanted()        → true while the video should be shown
-//   job             → { source, cacheDir, height, fps, bitrate }
+//   job             → { sources, backup, cacheDir, height, fps, bitrate, maxMb, maxVideos }
 //   sendOp(op, d)   → pass a gateway message from the worker on to Discord
 //   refreshVoice()  → leave and rejoin the channel to get fresh media-server details
 //   onGiveUp(text)  → called once when it stops trying
@@ -32,7 +32,7 @@ function createVideo(opts) {
   const maxFailures = opts.maxFailures || backoff.length;
   const settledAfter = opts.settledAfter || 300000; // a run this long counts as working
   const startTimeout = opts.startTimeout || 90000;
-  const prepareTimeout = opts.prepareTimeout || 1800000;
+  const prepareTimeout = opts.prepareTimeout || 600000; // preparing, without any sign of progress
   const aliveTimeout = opts.aliveTimeout || 90000;
   const freshFor = opts.freshFor === undefined ? 20000 : opts.freshFor;
   const refreshWait = opts.refreshWait || 15000;
@@ -43,6 +43,7 @@ function createVideo(opts) {
   let child = null;
   let job = null; // "prepare" | "stream"
   let runKey = null;
+  let workedKey = null; // connection details that have carried a media connection
   let phase = "idle"; // idle | preparing | connecting | playing | waiting | off
   let stopping = false;
   let reached = null; // how far the current run got: null | "voice" | "playing"
@@ -123,22 +124,28 @@ function createVideo(opts) {
 
   function onMessage(m) {
     if (!m || typeof m !== "object") return;
-    if (m.type === "log") log(`🎬 ${m.text}`);
-    else if (m.type === "op") {
+    if (m.type === "log") {
+      log(`🎬 ${m.text}`);
+      if (m.alert) alert(`🎬 ${m.text}`);
+    } else if (m.type === "op") {
       if (job === "stream" && !stopping) opts.sendOp(m.op, m.d);
       // While stopping, only "end the stream" is still passed on.
       else if (job === "stream" && m.op === 19) opts.sendOp(m.op, m.d);
     } else if (m.type === "prepared") {
       file = m.file;
+      const size = `${(m.size / 1048576).toFixed(0)} MB`;
+      const what = m.count ? `${m.count} video${m.count === 1 ? "" : "s"}` : m.backup ? "Backup video" : "Video";
+      const left = m.count && m.total > m.count ? ` — ${m.total - m.count} left out, see above` : "";
       log(
         m.cached
-          ? `🎬 Video file is ready (${(m.size / 1048576).toFixed(0)} MB, kept from before)`
-          : `🎬 Video prepared in ${gap((m.seconds || 0) * 1000)} (${(m.size / 1048576).toFixed(0)} MB)`
+          ? `🎬 ${m.count ? `${what} are` : `${what} file is`} ready (${size}, kept from before)`
+          : `🎬 ${what} prepared in ${gap((m.seconds || 0) * 1000)} (${size})${left}`
       );
     } else if (m.type === "state" && m.state === "voice") {
       reached = "voice";
       needFresh = false;
       refreshes = 0;
+      workedKey = runKey;
     } else if (m.type === "state" && m.state === "playing") {
       reached = "playing";
       phase = "playing";
@@ -225,10 +232,10 @@ function createVideo(opts) {
     // A run that hangs is ended and counted as a failure.
     if (child && !stopping) {
       const limit = job === "prepare" ? prepareTimeout : reached === "playing" ? aliveTimeout : startTimeout;
-      const since = reached === "playing" ? lastAlive : startedAt;
+      const since = job === "prepare" || reached === "playing" ? lastAlive : startedAt;
       if (now() - since > limit) {
         lastError = {
-          text: job === "prepare" ? "preparing the video took too long" : reached === "playing" ? "the video process stopped responding" : "the stream did not start in time",
+          text: job === "prepare" ? "preparing the video made no progress for a long time" : reached === "playing" ? "the video process stopped responding" : "the stream did not start in time",
           fatal: false,
         };
         try { child.kill("SIGKILL"); } catch { /* ignore */ }
@@ -262,9 +269,11 @@ function createVideo(opts) {
     }
     noServerSince = 0;
     if (now() < nextTryAt) return;
-    // Leaving and rejoining is visible to everyone in the channel, so it is
-    // done at most twice in a row.
-    if (needFresh && refreshes < 2 && now() - (ctx.serverAt || 0) > freshFor) {
+    // Discord only accepts the media-server details for a short while after the
+    // join (seen live: refused when 53s old). Details that are old and have
+    // never carried a connection are replaced first, by leaving and rejoining.
+    // That is visible to everyone in the channel, so at most twice in a row.
+    if ((needFresh || key !== workedKey) && refreshes < 2 && now() - (ctx.serverAt || 0) > freshFor) {
       needFresh = false;
       refreshes++;
       askFresh("the media-server details are old");
@@ -334,6 +343,18 @@ function createVideo(opts) {
       needFresh = false;
       refreshes = 0;
       announced = false;
+      if (!child) phase = "idle";
+      tick();
+    },
+    // Look the videos up again (a changed playlist) and prepare what is new.
+    // The stream pauses while that is done.
+    reload() {
+      file = null;
+      gaveUp = null;
+      failures = 0;
+      nextTryAt = 0;
+      lastError = null;
+      if (child && job === "stream") stopChild("fetching the videos again");
       if (!child) phase = "idle";
       tick();
     },

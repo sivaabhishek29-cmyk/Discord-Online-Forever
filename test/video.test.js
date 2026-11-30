@@ -22,7 +22,7 @@ h.start({
   VIDEO_URL: "https://example.test/clip.mp4",
   VIDEO_WORKER: path.join(__dirname, "fakes", "video_worker.js"),
   VIDEO_BACKOFF: "80,80,80,80,80,80,80,80", // eight tries before giving up
-  VIDEO_FRESH_FOR: "1",
+  VIDEO_FRESH_FOR: "150", // media details older than this count as old
   VIDEO_TICK: "25",
   VIDEO_REFRESH_WAIT: "400",
   FAKE_VIDEO_PLAN: PLAN,
@@ -56,7 +56,8 @@ h.finish("VIDEO TEST", async () => {
   // The file is prepared straight away, before the account is even online.
   await h.until(() => logged("🎬 Video prepared in 2s (3 MB)"), "video prepared at start");
   const prep = seen().find((e) => e.got === "prepare");
-  assert.strictEqual(prep.job.source, "https://example.test/clip.mp4");
+  assert.deepStrictEqual(prep.job.sources, ["https://example.test/clip.mp4"]);
+  assert(/^https:\/\/github\.com\/.+\.mp4$/.test(prep.job.backup), "the built-in video is the backup");
   assert.deepStrictEqual([prep.job.height, prep.job.fps, prep.job.bitrate], [720, 30, 2500]);
   assert.deepStrictEqual(prep.secrets, [], "the video process is not given the token or the alerts link");
 
@@ -166,5 +167,26 @@ h.finish("VIDEO TEST", async () => {
   await h.until(() => replies.includes("Video stream: off."), "status off");
   await h.sleep(300);
   assert.strictEqual(starts().length, startsAfterGiveUp + 2, "stays off");
+
+  // Details that are already old and were never used (the video file took a
+  // while to prepare, say): rejoin first, instead of a try that must fail.
+  let before = joins();
+  h.voiceState(null);
+  await h.until(() => joins() === before + 1, "rejoin while the video is off");
+  h.voiceState(h.VC);
+  server("voice-token-unused");
+  await h.sleep(300);
+  const [leftBefore, failuresBefore, startsBefore] = [leaves(), count("⚠️ Video:"), starts().length];
+  say("!video on");
+  await h.until(() => leaves() === leftBefore + 1, "leaves for fresh details before the first try");
+  assert.strictEqual(starts().length, startsBefore, "no try with the old details");
+  before = joins();
+  h.voiceState(null);
+  await h.until(() => joins() === before + 1, "comes straight back");
+  h.voiceState(h.VC);
+  server("voice-token-fresh");
+  await h.until(() => starts().length === startsBefore + 1, "starts with the fresh details");
+  assert.strictEqual(starts().pop().job.token, "voice-token-fresh");
+  assert.strictEqual(count("⚠️ Video:"), failuresBefore, "without a failed try first");
   assert(!h.logs.some((l) => /voice-token|stream-token|secret-part/.test(l)), "no media tokens or links in the log");
 });

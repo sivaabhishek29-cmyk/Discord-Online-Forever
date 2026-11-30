@@ -17,7 +17,8 @@ process.on("message", async (m) => {
       await send({ type: "error", text: "The video could not be prepared (boom)", fatal: false, stage: "preparing" });
       return process.exit(1);
     }
-    await send({ type: "prepared", file: "/tmp/fake-video.mkv", size: 3 * 1048576, seconds: 2 });
+    if (plan().prepareLog) await send({ type: "log", ...plan().prepareLog });
+    await send({ type: "prepared", file: "/tmp/fake-video.mkv", size: 3 * 1048576, seconds: 2, ...(plan().prepared || {}) });
     return process.exit(0);
   }
   if (m.type === "start") {

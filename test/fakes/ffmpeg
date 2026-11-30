@@ -1,8 +1,29 @@
 #!/usr/bin/env node
 // Stand-in for ffmpeg in tests: notes its arguments, then writes the output file.
+//   FAKE_FFMPEG_FAIL=1          every run fails
+//   FAKE_FFMPEG_FAIL_ON=text    runs whose input contains the text fail
+//   FAKE_FFMPEG_SILENT=text     inputs containing the text have no sound
+//   FAKE_FFMPEG_SIZE=bytes      size of what it writes (default 2048)
 const fs = require("fs");
 const args = process.argv.slice(2);
 if (args[0] === "-version") { console.log("ffmpeg version fake"); process.exit(0); }
 fs.appendFileSync(process.env.FAKE_FFMPEG_LOG, `${JSON.stringify(args)}\n`);
-if (process.env.FAKE_FFMPEG_FAIL) { console.error("clip.mp4: Invalid data found when processing input"); process.exit(1); }
-fs.writeFileSync(args[args.length - 1], Buffer.alloc(2048, 1));
+const input = args[args.indexOf("-i") + 1];
+const bad = process.env.FAKE_FFMPEG_FAIL || (process.env.FAKE_FFMPEG_FAIL_ON && input.includes(process.env.FAKE_FFMPEG_FAIL_ON));
+if (args[0] === "-hide_banner") {
+  // "What is in this file?" — ffmpeg answers on stderr and ends with an error.
+  if (bad) console.error(`${input}: Invalid data found when processing input`);
+  else {
+    console.error("  Stream #0:0(und): Video: h264 (High), yuv420p, 1920x1080, 60 fps");
+    if (!(process.env.FAKE_FFMPEG_SILENT && input.includes(process.env.FAKE_FFMPEG_SILENT))) console.error("  Stream #0:1(und): Audio: aac (LC), 44100 Hz, stereo");
+    console.error("At least one output file must be specified");
+  }
+  process.exit(1);
+}
+if (bad) { console.error("clip.mp4: Invalid data found when processing input"); process.exit(1); }
+let size = parseInt(process.env.FAKE_FFMPEG_SIZE, 10) || 2048;
+if (args.includes("concat")) {
+  // Joining: as big as the pieces together.
+  size = fs.readFileSync(input, "utf8").split("\n").reduce((sum, line) => sum + fs.statSync(/^file '(.*)'$/.exec(line)[1]).size, 0);
+} else if (args.includes("-fs")) size = Math.min(size, parseInt(args[args.indexOf("-fs") + 1], 10));
+fs.writeFileSync(args[args.length - 1], Buffer.alloc(size, 1));

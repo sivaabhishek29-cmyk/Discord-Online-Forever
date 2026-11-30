@@ -65,12 +65,26 @@ How it works:
 
 The streaming itself is done by [`@dank074/discord-video-stream`](https://github.com/Discord-RE/Discord-video-stream). It runs in its own process and is never given the account token, so a problem there cannot take the account offline.
 
-- When the stream breaks it is started again after a growing pause (15 s up to 10 min). If the media connection itself cannot be opened, the account leaves and rejoins the channel once to get fresh connection details (at most twice in a row). After six failures in a row it stops, says why in the log and the alerts channel, and the plain LIVE badge takes over. `!video on` starts over.
+- When the stream breaks it is started again after a growing pause (15 s up to 10 min). Discord only accepts the connection details for a short while after a join, so when they are old (the videos took a while to prepare) or the media connection cannot be opened, the account leaves and rejoins the channel for a second to get fresh ones (at most twice in a row). After six failures in a row it stops, says why in the log and the alerts channel, and the plain LIVE badge takes over. `!video on` starts over.
 - `!video` shows what it is doing; `!video off` stops it (remembered), `!video on` starts it again. `VIDEO=off` removes the feature; `!live off` also ends it.
 - Needs Node 22+, ffmpeg and a glibc-2.38+ Linux (the included `Dockerfile` provides all three). Where one is missing the log says which, and everything else keeps working.
 - Discord allows accounts without Nitro 720p at 30 frames a second; the defaults stay within that.
 
 Log lines to look for: `🎬 Video prepared in …`, `🎬 Starting the video stream…`, `🎬 Video is playing in the voice channel (on a loop)`. Problems start with `⚠️ Video:` or `❌ Video stream switched off:`.
+
+### A YouTube playlist, or several videos
+
+`VIDEO_URL` can also be a **YouTube playlist link**, a link to one YouTube video or Short, or **several links** (separated by spaces or new lines) — a mix is fine. The videos play one after another, then from the top again. Viewers only see the picture itself, full frame: no browser, no YouTube page.
+
+- The playlist must be **Public** or **Unlisted**. Private videos, live broadcasts and videos longer than 30 minutes are left out; the log says which and why.
+- YouTube videos are fetched with [yt-dlp](https://github.com/yt-dlp/yt-dlp) (installed by the `Dockerfile`), no larger than `VIDEO_HEIGHT`.
+- Every video is fitted into the same 16:9 frame. Tall videos (Shorts) get black bars at the sides.
+- The videos are joined into one file of at most `VIDEO_MAX_MB` (default 300 MB — about a quarter of an hour of busy 720p video, up to an hour of calm video). What does not fit is left out, and the log says so. While the videos are prepared the server needs about twice that much free disk space, which is why the default is small: Railway's trial plan has little. On a bigger plan raise it.
+- Preparing takes a while (very roughly a third to a half of the playing time) and uses CPU. With a Railway Volume it is only done again when the playlist changed.
+- A changed playlist is picked up at the next deploy or restart, or at once with `!video reload` (the stream pauses while the new videos are prepared).
+- **YouTube refuses many hosting servers** ("sign in to confirm you're not a bot"). When no video can be fetched, the video in `VIDEO_BACKUP_URL` (default: the `V1.0.0` release video) plays instead, and the log and the alerts channel say why. The dependable alternative is to upload the video files to a GitHub release and put their links in `VIDEO_URL`.
+
+Log lines: `🎬 YouTube playlist "…": N videos`, `🎬 Video 3 of N is ready: "…"`, `🎬 ⚠️ Video 4 of N left out ("…"): reason`, `🎬 N videos prepared in …`.
 
 ## VC timer
 
@@ -146,7 +160,10 @@ To get the link: in your own server, open the channel's settings → **Integrati
 | `SELF_DEAF` | no | `true` | `true` = shown deafened, `false` = not deafened |
 | `LIVE` | no | `on` | Show the LIVE (streaming) badge in the voice channel. `off` removes it |
 | `VIDEO` | no | `on` | Stream a real video in the voice channel. `off` keeps only the LIVE badge |
-| `VIDEO_URL` | no | the `V1.0.0` release video | Direct link to a video file (not YouTube), or a file path inside the project |
+| `VIDEO_URL` | no | the `V1.0.0` release video | What to play: a direct link to a video file, a file path inside the project, a YouTube video or playlist link — or several links separated by spaces |
+| `VIDEO_BACKUP_URL` | no | the `V1.0.0` release video | Played when nothing in `VIDEO_URL` can be used (YouTube said no). `off` = none |
+| `VIDEO_MAX_MB` | no | `300` | Several videos: how big the joined file may get. The server needs twice this much free disk space while preparing |
+| `VIDEO_MAX_VIDEOS` | no | `50` | Several videos: how many are used at most |
 | `VIDEO_HEIGHT` | no | `720` | Picture height in pixels (the video is never scaled up) |
 | `VIDEO_FPS` | no | `30` | Frames a second |
 | `VIDEO_BITRATE` | no | `2500` | Picture quality in kbps |
@@ -204,6 +221,7 @@ Send these from your own account (DM or any text channel). Only your own message
 - `!status` — show current VC / target / connection state
 - `!vcs` — list all voice channels with IDs
 - `!video` / `!video off` / `!video on` — what the video stream is doing, stop it, start it again
+- `!video reload` — look the YouTube playlist up again and prepare what changed
 - `!live` / `!live off` / `!live on` — is the LIVE badge showing, remove it, ask for it again
 - `!timer` — time in VC for this stay and in total
 - `!reload` — read the cards' applications again (new pictures) and send the cards again
@@ -217,6 +235,7 @@ Send these from your own account (DM or any text channel). Only your own message
 
 - `npm: command not found` on Railway — Railway didn't use the included `Dockerfile`. `railway.toml` sets the builder to **Dockerfile**; in Railway → Settings → Build make sure nothing overrides that, and leave the Start Command empty. Check **Deployments → Logs**, not Console.
 - `❌ Video stream switched off: …` — the text after the colon is the reason. `ffmpeg is not installed` / `needs Node.js 22` / `could not be loaded` mean the service was not built from the included `Dockerfile`. `Discord closed the voice media connection (code …)` and `did not answer` come from Discord's media servers; send `!video on` to try again.
+- `🎬 ⚠️ The videos could not be used (YouTube: …). Playing the backup video instead.` — YouTube did not hand out the videos. `asks this server to sign in` / `asked too often`: YouTube is refusing the hosting server; this cannot be fixed from here — upload the video files to a GitHub release and put their links in `VIDEO_URL`. `this playlist does not exist`: copy the playlist link again and make sure the playlist is Public or Unlisted. `yt-dlp … is not installed`: the service was not built from the included `Dockerfile`.
 - Logs stop at `Connecting to Discord...` — wait a minute; the next lines now say why. `Discord rejected the token` means the `token` variable is wrong or expired (changing your password or logging out resets it): copy a fresh one, no quotes or spaces. `Could not get the gateway address` / repeated `Gateway error` lines mean the host can't reach Discord; it keeps retrying on its own.
 - `Not logged in yet (shard 0: ready)` — old version: the library waited for a server-sync reply Discord no longer sends. Fixed in `eris_user_patch.js`; redeploy the latest `main`.
 - Status line shows but the card doesn't — look in the logs for `👁️ Discord reports this account as`. If the card is listed there, Discord has it and the account's privacy setting is hiding it: on that account open Settings > Activity Privacy and turn on "Share your detected activities with others" (also check the same switch in the server's privacy settings). If the logs say `dropped the card`, the `APPLICATION_ID` is wrong.

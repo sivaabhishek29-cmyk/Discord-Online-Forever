@@ -203,9 +203,30 @@ const VIDEO_ENABLED = !/^(off|false|0|no)$/i.test((process.env.VIDEO || "").trim
 const VIDEO_DEFAULT_URL =
   "https://github.com/sivaabhishek29-cmyk/Discord-Online-Forever/releases/download/V1.0.0/" +
   "NBSPLV_-_The_lost_soul_down_X_Lost_soul_._Chainsaw_Man_Girls_._ART__Inoitoh_1080p60.mp4";
-const VIDEO_URL_ENV = (process.env.VIDEO_URL || VIDEO_DEFAULT_URL).trim();
-// A link, or a file inside the project.
-const VIDEO_SOURCE = /^https?:\/\//i.test(VIDEO_URL_ENV) ? VIDEO_URL_ENV : path.resolve(__dirname, VIDEO_URL_ENV);
+// What to play: a direct link to a video file, a file inside the project, a
+// YouTube video or playlist link — or several of these, in playing order.
+function videoSources(value) {
+  const isLink = (s) => /^https?:\/\//i.test(s);
+  const out = [];
+  // Links copied from a web page often carry "&amp;" where "&" is meant.
+  for (const part of String(value || "").replace(/&amp;/g, "&").split(/\s*[\n|]\s*/)) {
+    const words = part.split(/[\s,]+/).filter(Boolean);
+    // Links may also be separated by spaces or commas (a file name may contain those).
+    if (words.length > 1 && words.every(isLink)) out.push(...words);
+    else if (part.trim()) out.push(part.trim());
+  }
+  return out.map((s) => (isLink(s) ? s : path.resolve(__dirname, s)));
+}
+const VIDEO_SOURCES = videoSources(process.env.VIDEO_URL).length ? videoSources(process.env.VIDEO_URL) : [VIDEO_DEFAULT_URL];
+// Played when nothing from VIDEO_URL can be used (YouTube refuses many servers). "off" = none.
+const VIDEO_BACKUP = /^(off|none|false|0|no)$/i.test((process.env.VIDEO_BACKUP_URL || "").trim())
+  ? null
+  : videoSources(process.env.VIDEO_BACKUP_URL)[0] || VIDEO_DEFAULT_URL;
+const VIDEO_FROM_YOUTUBE = VIDEO_SOURCES.some((s) => /^https?:\/\/([\w-]+\.)?(youtube\.com|youtu\.be|youtube-nocookie\.com)\//i.test(s));
+// Several videos are joined into one file; this is how big it may get (the
+// server needs twice this much free disk space while the videos are prepared).
+const VIDEO_MAX_MB = Math.min(20000, Math.max(20, parseIntEnv(process.env.VIDEO_MAX_MB, 300)));
+const VIDEO_MAX_VIDEOS = Math.min(500, Math.max(1, parseIntEnv(process.env.VIDEO_MAX_VIDEOS, 50)));
 // Smaller picture, fewer frames = less data. 720p at 30 frames a second by default.
 const VIDEO_HEIGHT = Math.min(1080, Math.max(144, parseIntEnv(process.env.VIDEO_HEIGHT, 720)));
 const VIDEO_FPS = Math.min(60, Math.max(5, parseIntEnv(process.env.VIDEO_FPS, 30)));
@@ -1093,7 +1114,7 @@ async function handleCommand(msg) {
         `${COMMAND_PREFIX}countdown 31-12-2026 23:59 — the card's clock counts down to that moment; ${COMMAND_PREFIX}countdown off — count up again`,
         `${COMMAND_PREFIX}reload — read the cards' applications again (new pictures) and send the cards again`,
         `${COMMAND_PREFIX}day — which day the counter is on; ${COMMAND_PREFIX}day 5 — make today day 5`,
-        `${COMMAND_PREFIX}video — is the video stream running; ${COMMAND_PREFIX}video off | on — stop it / start it again`,
+        `${COMMAND_PREFIX}video — is the video stream running; ${COMMAND_PREFIX}video off | on — stop it / start it again; ${COMMAND_PREFIX}video reload — fetch a changed playlist`,
         `${COMMAND_PREFIX}live — is the LIVE badge on; ${COMMAND_PREFIX}live off | on — remove it / ask for it again`,
         `${COMMAND_PREFIX}help — this message`,
       ].join("\n")
@@ -1152,6 +1173,19 @@ async function handleCommand(msg) {
         video.reset();
         syncVideo();
         await reply(msg, `Video stream on. Now: ${video.status()}.`);
+      }
+    } else if (word === "reload" || word === "refresh" || word === "update") {
+      if (!videoWanted()) {
+        await reply(msg, `The video stream is off. Send ${COMMAND_PREFIX}video on first.`);
+      } else {
+        video.reload();
+        syncVideo();
+        await reply(
+          msg,
+          VIDEO_FROM_YOUTUBE || VIDEO_SOURCES.length > 1
+            ? "Looking the videos up again. If the list changed, the stream pauses while the videos are prepared — that can take a while."
+            : "Checking the video file again."
+        );
       }
     } else {
       await reply(msg, `Video stream: ${video.status()}.`);
@@ -1458,7 +1492,10 @@ function main() {
   video = createVideo({
     wanted: videoWanted,
     job: {
-      source: VIDEO_SOURCE,
+      sources: VIDEO_SOURCES,
+      backup: VIDEO_SOURCES.length === 1 && VIDEO_SOURCES[0] === VIDEO_BACKUP ? null : VIDEO_BACKUP,
+      maxMb: VIDEO_MAX_MB,
+      maxVideos: VIDEO_MAX_VIDEOS,
       cacheDir: HAS_PERSISTENT_DISK ? path.join(DATA_DIR, "video") : path.join(os.tmpdir(), "dof-video"),
       height: VIDEO_HEIGHT,
       fps: VIDEO_FPS,
@@ -1482,7 +1519,10 @@ function main() {
     alert: sendAlert,
   });
   if (videoWanted()) {
-    log(`🎬 Video stream: on (${VIDEO_HEIGHT}p, ${VIDEO_FPS} fps) from ${clip(VIDEO_URL_ENV, 120)}`);
+    log(
+      `🎬 Video stream: on (${VIDEO_HEIGHT}p, ${VIDEO_FPS} fps) from ${VIDEO_FROM_YOUTUBE ? "YouTube: " : ""}${clip(VIDEO_SOURCES[0], 120)}` +
+        (VIDEO_SOURCES.length > 1 ? ` and ${VIDEO_SOURCES.length - 1} more` : "")
+    );
     video.sync(null); // start preparing the file now; streaming begins once in voice
   } else {
     log(`🎬 Video stream: off${VIDEO_ENABLED ? "" : " (VIDEO variable)"}`);
