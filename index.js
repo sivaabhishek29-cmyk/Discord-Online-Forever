@@ -1,6 +1,8 @@
 const Eris = require("eris");
 const keepAlive = require("./keep_alive.js");
 const path = require("path");
+const os = require("os");
+const { createVideo } = require("./video.js");
 const { applyUserAccountPatch, forceShardReady } = require("./eris_user_patch.js");
 const { createVcTimer, formatDuration, formatStopwatch } = require("./vc_timer.js");
 const { createAlerts, formatGap } = require("./alerts.js");
@@ -195,6 +197,19 @@ const LIVE_ENABLED = !/^(off|false|0|no)$/i.test((process.env.LIVE || "").trim()
 // How long to wait before asking again when the badge is not (or no longer) showing.
 const LIVE_RETRY = parseIntEnv(process.env.LIVE_RETRY, 120000);
 const LIVE_SETTLED_AFTER = 600000; // a badge that lasted this long counts as working
+// A real video, streamed on a loop in the voice channel. "off" keeps only the
+// badge. The work is done in a separate process (video_worker.js).
+const VIDEO_ENABLED = !/^(off|false|0|no)$/i.test((process.env.VIDEO || "").trim());
+const VIDEO_DEFAULT_URL =
+  "https://github.com/sivaabhishek29-cmyk/Discord-Online-Forever/releases/download/V1.0.0/" +
+  "NBSPLV_-_The_lost_soul_down_X_Lost_soul_._Chainsaw_Man_Girls_._ART__Inoitoh_1080p60.mp4";
+const VIDEO_URL_ENV = (process.env.VIDEO_URL || VIDEO_DEFAULT_URL).trim();
+// A link, or a file inside the project.
+const VIDEO_SOURCE = /^https?:\/\//i.test(VIDEO_URL_ENV) ? VIDEO_URL_ENV : path.resolve(__dirname, VIDEO_URL_ENV);
+// Smaller picture, fewer frames = less data. 720p at 30 frames a second by default.
+const VIDEO_HEIGHT = Math.min(1080, Math.max(144, parseIntEnv(process.env.VIDEO_HEIGHT, 720)));
+const VIDEO_FPS = Math.min(60, Math.max(5, parseIntEnv(process.env.VIDEO_FPS, 30)));
+const VIDEO_BITRATE = Math.min(8000, Math.max(200, parseIntEnv(process.env.VIDEO_BITRATE, 2500))); // kbps
 const DEFAULT_GATEWAY_URL = "wss://gateway.discord.gg";
 
 // ---------------------------------------------------------------------------
@@ -222,6 +237,11 @@ let liveAskedAt = 0;
 let liveShownSince = 0;
 let liveFailures = 0; // times in a row the badge did not appear, or was taken away quickly
 let liveBlocked = null; // set when Discord refuses outright; cleared by the next join
+let video = null; // created in main()
+// What Discord last said about the media server for our voice channel:
+// { guildId, endpoint, token, at }. Only needed for the real video stream.
+let voiceServer = null;
+let voiceRefreshing = false; // true while we leave and rejoin on purpose
 let alerts = null; // created in main()
 let startAlertSent = false;
 let tokenAlertSent = false;
@@ -316,6 +336,7 @@ function liveShowing() {
 
 // Asks Discord to mark the account as streaming in the channel it is in.
 function startLive(reason) {
+  if (video && video.owns()) return false; // the real video stream brings its own badge
   if (!liveWanted() || !bot || !bot.ready || !selfVoice || heldByOtherDevice()) return false;
   if (!targetChannelId || selfVoice.channelId !== targetChannelId || !selfVoice.guildId) return false;
   const channel = bot.getChannel(selfVoice.channelId);
@@ -345,6 +366,7 @@ function stopLive() {
 // From the watchdog: put the badge back if it is missing, without hammering
 // Discord when it keeps taking it away.
 function ensureLive() {
+  if (video && video.owns()) return;
   if (!liveWanted() || liveBlocked || !selfVoice) return;
   if (liveShowing()) {
     if (liveFailures && Date.now() - liveShownSince >= LIVE_SETTLED_AFTER) liveFailures = 0;
@@ -376,6 +398,7 @@ function onLiveState(wasShowing) {
     log("🔴 LIVE badge is showing");
   } else if (!showing && wasShowing && selfVoice) {
     log("⚪ LIVE badge went off");
+    if (video && video.owns()) return; // the video process deals with its own stream
     if (Date.now() - liveShownSince < LIVE_SETTLED_AFTER) noteLiveFailure();
     liveAskedAt = Date.now(); // wait a full retry period before asking again
   }
@@ -387,12 +410,81 @@ function onStreamDelete(d) {
   log(`⚪ Discord ended the stream (${reason})`);
   if (/unauthori[sz]ed|invalid_channel/i.test(reason)) {
     liveBlocked = reason;
+    if (video && video.owns()) {
+      video.refuse(`Discord refused the stream (${reason}) — the account most likely lacks the "Video" permission in that voice channel`);
+      return;
+    }
     const text =
       `Discord refused the LIVE badge (${reason}). The account most likely lacks the "Video" permission in that ` +
       "voice channel. It will try again after the next join.";
     log(`⚠️ ${text}`);
     sendAlert(`⚠️ ${text}`);
   }
+}
+
+// --- Real video stream ---------------------------------------------------------
+function videoWanted() {
+  return VIDEO_ENABLED && liveWanted() && !vcTimer.get("videoOff");
+}
+
+// Where the video should be streamed right now, or null.
+function videoContext() {
+  if (!selfVoice || heldByOtherDevice() || intentionalLeave) return null;
+  if (!targetChannelId || selfVoice.channelId !== targetChannelId) return null;
+  if (!selfVoice.guildId || !selfVoice.sessionId) return null;
+  const channel = bot.getChannel(selfVoice.channelId);
+  if (channel && channel.type === 13) return null; // stage channels have no Go Live
+  const server = voiceServer && voiceServer.guildId === selfVoice.guildId && voiceServer.endpoint ? voiceServer : null;
+  return {
+    userId: bot.user.id,
+    guildId: selfVoice.guildId,
+    channelId: selfVoice.channelId,
+    sessionId: selfVoice.sessionId,
+    endpoint: server ? server.endpoint : null,
+    token: server ? server.token : null,
+    serverAt: server ? server.at : 0,
+  };
+}
+
+function syncVideo() {
+  // While the gateway is reconnecting, the stream has its own connection and
+  // keeps going; decide again once we know where we stand.
+  if (!video || !bot || !bot.ready) return;
+  video.sync(videoContext());
+}
+
+function onVoiceServer(d) {
+  if (!d || !d.guild_id) return;
+  voiceServer = { guildId: d.guild_id, endpoint: d.endpoint || null, token: d.token || null, at: Date.now() };
+  syncVideo();
+}
+
+// Gateway messages the video process wants sent. Being in the channel is
+// handled here, so only the stream messages are passed on.
+function videoSendOp(op, d) {
+  if (!bot || !bot.ready || !selfVoice || !d) return;
+  if (![GATEWAY_OP_STREAM_CREATE, GATEWAY_OP_STREAM_DELETE, GATEWAY_OP_STREAM_SET_PAUSED].includes(op)) return;
+  const shard = bot.shards.get((bot.guildShardMap && bot.guildShardMap[selfVoice.guildId]) || 0);
+  if (!shard) return;
+  if (op === GATEWAY_OP_STREAM_CREATE) {
+    liveKey = `guild:${d.guild_id}:${d.channel_id}:${bot.user.id}`;
+    liveAskedAt = Date.now();
+  } else if (op === GATEWAY_OP_STREAM_DELETE) {
+    liveKey = null;
+  }
+  shard.sendWS(op, d);
+}
+
+// Leaves and rejoins the channel on purpose: Discord then sends fresh details
+// for the media connection. Takes about a second.
+function refreshVoice() {
+  if (!bot || !bot.ready || !selfVoice || heldByOtherDevice() || intentionalLeave || joining || voiceRefreshing) return;
+  voiceRefreshing = true;
+  const guard = setTimeout(() => {
+    voiceRefreshing = false;
+  }, 15000);
+  if (guard.unref) guard.unref();
+  sendVoiceState(selfVoice.guildId, null);
 }
 
 function ensureMuteDeaf() {
@@ -435,7 +527,14 @@ function onSelfVoiceState(d) {
       return;
     }
     selfVoice = null;
+    voiceServer = null;
     updateStatus();
+    if (previous && voiceRefreshing && !intentionalLeave) {
+      // Our own doing (see refreshVoice): go straight back in.
+      const back = setTimeout(() => joinVoice(), Math.min(REJOIN_DELAY, 1000));
+      if (back.unref) back.unref();
+      return;
+    }
     if (previous) {
       log(`⚠️ No longer in ${describeChannel(previous.channelId)} (kicked, disconnected or left)`);
       if (!intentionalLeave) {
@@ -553,8 +652,10 @@ async function joinVoice(channelId = targetChannelId) {
       log(`✅ Joined ${describeChannel(channelId)} — staying here`);
       if (voiceLostAt) sendAlert(`✅ Back in ${channelLabel(channelId)} after ${formatGap(Date.now() - voiceLostAt)}.`);
       voiceLostAt = 0;
+      voiceRefreshing = false;
       liveBlocked = null;
       if (!liveShowing()) startLive("joined");
+      safely("video", syncVideo);
       lastMuteFix = 0;
       ensureMuteDeaf(); // puts the flags right if this attempt flipped one
       return true;
@@ -594,6 +695,7 @@ function leaveVoice() {
 function startWatchdog() {
   if (watchdogTimer) return;
   watchdogTimer = setInterval(() => {
+    safely("video", syncVideo);
     if (!bot || !bot.ready || !targetChannelId) return;
     if (intentionalLeave || !AUTO_REJOIN) return;
 
@@ -603,6 +705,7 @@ function startWatchdog() {
       if (knownSessionIds && !knownSessionIds.has(selfVoice.sessionId)) {
         log("📱 The other device that held voice is gone — rejoining");
         selfVoice = null;
+        voiceServer = null;
         safely("activity", syncTimerAndPresence);
         joinVoice();
       }
@@ -990,6 +1093,7 @@ async function handleCommand(msg) {
         `${COMMAND_PREFIX}countdown 31-12-2026 23:59 — the card's clock counts down to that moment; ${COMMAND_PREFIX}countdown off — count up again`,
         `${COMMAND_PREFIX}reload — read the cards' applications again (new pictures) and send the cards again`,
         `${COMMAND_PREFIX}day — which day the counter is on; ${COMMAND_PREFIX}day 5 — make today day 5`,
+        `${COMMAND_PREFIX}video — is the video stream running; ${COMMAND_PREFIX}video off | on — stop it / start it again`,
         `${COMMAND_PREFIX}live — is the LIVE badge on; ${COMMAND_PREFIX}live off | on — remove it / ask for it again`,
         `${COMMAND_PREFIX}help — this message`,
       ].join("\n")
@@ -1028,20 +1132,50 @@ async function handleCommand(msg) {
     return;
   }
 
+  if (cmd === "video") {
+    const word = arg.toLowerCase();
+    if (!VIDEO_ENABLED) {
+      await reply(msg, "The video stream is switched off by the VIDEO variable.");
+    } else if (word === "off" || word === "stop") {
+      vcTimer.set("videoOff", true);
+      video.sync(videoContext());
+      // Back to the badge alone (if that is wanted).
+      const badge = setTimeout(() => safely("LIVE badge", () => !liveShowing() && startLive("video switched off")), 1500);
+      if (badge.unref) badge.unref();
+      await reply(msg, "Video stream off.");
+    } else if (word === "on" || word === "start" || word === "retry") {
+      vcTimer.set("videoOff", null);
+      if (!liveWanted()) {
+        await reply(msg, `The LIVE badge is off, and the video needs it. Send ${COMMAND_PREFIX}live on first.`);
+      } else {
+        liveBlocked = null;
+        video.reset();
+        syncVideo();
+        await reply(msg, `Video stream on. Now: ${video.status()}.`);
+      }
+    } else {
+      await reply(msg, `Video stream: ${video.status()}.`);
+    }
+    return;
+  }
+
   if (cmd === "live" || cmd === "stream") {
     const word = arg.toLowerCase();
     if (!LIVE_ENABLED) {
       await reply(msg, "The LIVE badge is switched off by the LIVE variable.");
     } else if (word === "off") {
       vcTimer.set("liveOff", true);
+      safely("video", syncVideo); // the video stream ends with the badge
       stopLive();
       await reply(msg, "LIVE badge off.");
     } else if (word === "on") {
       vcTimer.set("liveOff", null);
       liveBlocked = null;
       liveFailures = 0;
+      safely("video", () => { video.reset(); syncVideo(); });
       const asked = liveShowing() || startLive("switched on");
-      await reply(msg, asked ? "Asked Discord for the LIVE badge." : "LIVE badge on. It will be asked for once the account is in the voice channel.");
+      if (video.owns()) await reply(msg, `LIVE on. Video stream: ${video.status()}.`);
+      else await reply(msg, asked ? "Asked Discord for the LIVE badge." : "LIVE badge on. It will be asked for once the account is in the voice channel.");
     } else {
       await reply(
         msg,
@@ -1136,6 +1270,7 @@ async function handleCommand(msg) {
         `Auto-rejoin: ${AUTO_REJOIN} (paused=${intentionalLeave})`,
         `Mute/deaf: ${SELF_MUTE}/${SELF_DEAF}`,
         `LIVE badge: ${!liveWanted() ? "off" : liveShowing() ? "showing" : "not showing"}`,
+        `Video stream: ${video.status()}`,
         `Timer: ${timerText()}`,
       ].join("\n")
     );
@@ -1241,6 +1376,7 @@ function onClientReady() {
   } else {
     // A fresh session never inherits the old one's voice state.
     selfVoice = null;
+    voiceServer = null;
     ourVoiceSessionId = null;
     unconfirmedJoins = 0;
     if (targetChannelId) intentionalLeave = false;
@@ -1318,6 +1454,39 @@ function main() {
     );
   }
   if (!vcTimer.save()) log("⚠️ VC timer cannot write its file — the total will not be kept.");
+
+  video = createVideo({
+    wanted: videoWanted,
+    job: {
+      source: VIDEO_SOURCE,
+      cacheDir: HAS_PERSISTENT_DISK ? path.join(DATA_DIR, "video") : path.join(os.tmpdir(), "dof-video"),
+      height: VIDEO_HEIGHT,
+      fps: VIDEO_FPS,
+      bitrate: VIDEO_BITRATE,
+    },
+    workerPath: process.env.VIDEO_WORKER ? path.resolve(process.env.VIDEO_WORKER) : undefined,
+    backoff: process.env.VIDEO_BACKOFF ? process.env.VIDEO_BACKOFF.split(",").map((n) => parseInt(n, 10) || 1000) : undefined,
+    tickEvery: parseIntEnv(process.env.VIDEO_TICK, 5000),
+    freshFor: process.env.VIDEO_FRESH_FOR === undefined ? undefined : parseIntEnv(process.env.VIDEO_FRESH_FOR, 20000),
+    refreshWait: parseIntEnv(process.env.VIDEO_REFRESH_WAIT, 15000),
+    startTimeout: parseIntEnv(process.env.VIDEO_START_TIMEOUT, 90000),
+    sendOp: (op, d) => safely("video", () => videoSendOp(op, d)),
+    refreshVoice: () => safely("video", refreshVoice),
+    onGiveUp: () => {
+      // Back to the badge alone.
+      liveAskedAt = 0;
+      liveFailures = 0;
+      safely("LIVE badge", () => !liveBlocked && !liveShowing() && startLive("video unavailable"));
+    },
+    log,
+    alert: sendAlert,
+  });
+  if (videoWanted()) {
+    log(`🎬 Video stream: on (${VIDEO_HEIGHT}p, ${VIDEO_FPS} fps) from ${clip(VIDEO_URL_ENV, 120)}`);
+    video.sync(null); // start preparing the file now; streaming begins once in voice
+  } else {
+    log(`🎬 Video stream: off${VIDEO_ENABLED ? "" : " (VIDEO variable)"}`);
+  }
   log(
     `🎭 Activity: ${activityConfig.mode}, status ${STATUS}` +
       (activityConfig.appId ? `, application ${activityConfig.appId}` : ", no valid APPLICATION_ID (card disabled)")
@@ -1454,11 +1623,17 @@ function main() {
     } catch (err) {
       log(`⚠️ Session report error: ${safeErr(err)}`);
     }
+    if (packet.t === "VOICE_SERVER_UPDATE") safely("video", () => onVoiceServer(packet.d));
+    if (packet.t === "STREAM_CREATE" || packet.t === "STREAM_SERVER_UPDATE" || packet.t === "STREAM_DELETE") {
+      // Before onStreamDelete: that may switch the video off.
+      safely("video", () => video && video.onGateway(packet.t, packet.d));
+    }
     if (packet.t === "STREAM_DELETE") safely("LIVE badge", () => onStreamDelete(packet.d));
     if (packet.t !== "VOICE_STATE_UPDATE") return;
     if (!bot.user || packet.d.user_id !== bot.user.id) return;
     try {
       onSelfVoiceState(packet.d);
+      safely("video", syncVideo);
     } catch (err) {
       log(`⚠️ Voice state handler error: ${safeErr(err)}`);
     }
@@ -1553,6 +1728,7 @@ function shutdown() {
   if (watchdogTimer) clearInterval(watchdogTimer);
   if (rejoinTimer) clearTimeout(rejoinTimer);
   intentionalLeave = true;
+  safely("video", () => video && video.shutdown());
   try {
     if (vcTimer) {
       vcTimer.stop();
