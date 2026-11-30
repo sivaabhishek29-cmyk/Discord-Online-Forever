@@ -174,23 +174,28 @@ function within(promise, ms, what) {
   ]).finally(() => clearTimeout(timer));
 }
 
+// Every socket the library opens notes the code Discord closes it with.
+const closeCodes = new WeakMap();
+function noteCloseCodes() {
+  const Real = globalThis.WebSocket;
+  globalThis.WebSocket = class extends Real {
+    constructor(...args) {
+      super(...args);
+      this.addEventListener("close", (e) => closeCodes.set(this, `${e.code}${e.reason ? ` ${e.reason}` : ""}`));
+    }
+  };
+}
+
 // The library closes a broken media connection without telling anyone; look
-// for that, and note the close code Discord gave.
+// for that, and pass on the close code.
 function watchConnections() {
-  const seen = new WeakSet();
-  const codes = {};
   timers.push(setInterval(() => {
     const voice = streamer && streamer.voiceConnection;
     const list = voice ? [["voice", voice], ["stream", voice.streamConnection]] : [];
     for (const [name, conn] of list) {
-      if (!conn) continue;
-      if (conn.ws && !seen.has(conn.ws)) {
-        seen.add(conn.ws);
-        conn.ws.addEventListener("close", (e) => { codes[name] = `${e.code}${e.reason ? ` ${e.reason}` : ""}`; });
-      }
-      if (conn._closed && !ending) {
-        fail(`Discord closed the ${name} media connection${codes[name] ? ` (code ${codes[name]})` : ""}`);
-      }
+      if (!conn || !conn._closed || ending) continue;
+      const code = conn.ws ? closeCodes.get(conn.ws) : null;
+      fail(`Discord closed the ${name} media connection${code ? ` (code ${code})` : ""}`);
     }
   }, 100));
 }
@@ -199,6 +204,7 @@ async function start(job) {
   if (typeof WebSocket === "undefined") {
     return fail(`Video needs Node.js 22 or newer on the server (this is ${process.version})`, true);
   }
+  noteCloseCodes();
   let lib;
   try {
     lib = await import(LIB);

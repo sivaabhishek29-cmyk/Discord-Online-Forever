@@ -43,6 +43,7 @@ function createVideo(opts) {
   let child = null;
   let job = null; // "prepare" | "stream"
   let runKey = null;
+  let workedKey = null; // connection details that have carried a media connection
   let phase = "idle"; // idle | preparing | connecting | playing | waiting | off
   let stopping = false;
   let reached = null; // how far the current run got: null | "voice" | "playing"
@@ -139,6 +140,7 @@ function createVideo(opts) {
       reached = "voice";
       needFresh = false;
       refreshes = 0;
+      workedKey = runKey;
     } else if (m.type === "state" && m.state === "playing") {
       reached = "playing";
       phase = "playing";
@@ -262,9 +264,11 @@ function createVideo(opts) {
     }
     noServerSince = 0;
     if (now() < nextTryAt) return;
-    // Leaving and rejoining is visible to everyone in the channel, so it is
-    // done at most twice in a row.
-    if (needFresh && refreshes < 2 && now() - (ctx.serverAt || 0) > freshFor) {
+    // Discord only accepts the media-server details for a short while after the
+    // join (seen live: refused when 53s old). Details that are old and have
+    // never carried a connection are replaced first, by leaving and rejoining.
+    // That is visible to everyone in the channel, so at most twice in a row.
+    if ((needFresh || key !== workedKey) && refreshes < 2 && now() - (ctx.serverAt || 0) > freshFor) {
       needFresh = false;
       refreshes++;
       askFresh("the media-server details are old");
