@@ -87,7 +87,7 @@ h.finish("VIDEO TEST", async () => {
   assert.deepStrictEqual(seen().filter((e) => e.got === "gateway").map((e) => e.t), ["STREAM_CREATE", "STREAM_SERVER_UPDATE"]);
   h.voiceState(h.VC, "gateway-session", { self_stream: true });
   say("!video");
-  await h.until(() => replies.some((r) => /^Video stream: playing for \d+s\.$/.test(r)), "!video reply");
+  await h.until(() => replies.some((r) => /^Video stream: playing for \d+s\. Source: the video in VIDEO_URL\.$/.test(r)), "!video reply");
   await h.sleep(300);
   assert.strictEqual(starts().length, 1, "left alone while it plays");
   assert.strictEqual(h.sentOp(18).length, 1);
@@ -164,7 +164,7 @@ h.finish("VIDEO TEST", async () => {
   say("!video off");
   await h.until(() => replies.includes("Video stream off.") && seen().filter((e) => e.got === "stop").length === stops + 1, "stopped by !video off");
   say("!video");
-  await h.until(() => replies.includes("Video stream: off."), "status off");
+  await h.until(() => replies.includes("Video stream: off. Source: the video in VIDEO_URL."), "status off");
   await h.sleep(300);
   assert.strictEqual(starts().length, startsAfterGiveUp + 2, "stays off");
 

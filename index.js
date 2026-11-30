@@ -223,10 +223,19 @@ const VIDEO_BACKUP = /^(off|none|false|0|no)$/i.test((process.env.VIDEO_BACKUP_U
   ? null
   : videoSources(process.env.VIDEO_BACKUP_URL)[0] || VIDEO_DEFAULT_URL;
 const VIDEO_FROM_YOUTUBE = VIDEO_SOURCES.some((s) => /^https?:\/\/([\w-]+\.)?(youtube\.com|youtu\.be|youtube-nocookie\.com)\//i.test(s));
-// Several videos are joined into one file; this is how big it may get (the
-// server needs twice this much free disk space while the videos are prepared).
-const VIDEO_MAX_MB = Math.min(20000, Math.max(20, parseIntEnv(process.env.VIDEO_MAX_MB, 300)));
+// Several videos: how much disk space the prepared videos may take together.
+const VIDEO_MAX_MB = Math.min(20000, Math.max(20, parseIntEnv(process.env.VIDEO_MAX_MB, 400)));
 const VIDEO_MAX_VIDEOS = Math.min(500, Math.max(1, parseIntEnv(process.env.VIDEO_MAX_VIDEOS, 50)));
+// For "!video": where the video comes from.
+const VIDEO_SOURCE_TEXT = !videoSources(process.env.VIDEO_URL).length
+  ? "the built-in video (VIDEO_URL is not set)"
+  : VIDEO_FROM_YOUTUBE
+    ? `the YouTube link in VIDEO_URL${VIDEO_SOURCES.length > 1 ? ` and ${VIDEO_SOURCES.length - 1} more` : ""}`
+    : VIDEO_SOURCES.length > 1
+      ? `the ${VIDEO_SOURCES.length} videos in VIDEO_URL`
+      : "the video in VIDEO_URL";
+// Several videos: a new random order every round. "off" = playlist order.
+const VIDEO_SHUFFLE = !/^(off|false|0|no)$/i.test((process.env.VIDEO_SHUFFLE || "").trim());
 // Smaller picture, fewer frames = less data. 720p at 30 frames a second by default.
 const VIDEO_HEIGHT = Math.min(1080, Math.max(144, parseIntEnv(process.env.VIDEO_HEIGHT, 720)));
 const VIDEO_FPS = Math.min(60, Math.max(5, parseIntEnv(process.env.VIDEO_FPS, 30)));
@@ -1188,7 +1197,7 @@ async function handleCommand(msg) {
         );
       }
     } else {
-      await reply(msg, `Video stream: ${video.status()}.`);
+      await reply(msg, `Video stream: ${video.status()}. Source: ${VIDEO_SOURCE_TEXT}.`);
     }
     return;
   }
@@ -1496,6 +1505,7 @@ function main() {
       backup: VIDEO_SOURCES.length === 1 && VIDEO_SOURCES[0] === VIDEO_BACKUP ? null : VIDEO_BACKUP,
       maxMb: VIDEO_MAX_MB,
       maxVideos: VIDEO_MAX_VIDEOS,
+      shuffle: VIDEO_SHUFFLE,
       cacheDir: HAS_PERSISTENT_DISK ? path.join(DATA_DIR, "video") : path.join(os.tmpdir(), "dof-video"),
       height: VIDEO_HEIGHT,
       fps: VIDEO_FPS,

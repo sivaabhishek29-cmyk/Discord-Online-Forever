@@ -74,17 +74,18 @@ Log lines to look for: `🎬 Video prepared in …`, `🎬 Starting the video st
 
 ### A YouTube playlist, or several videos
 
-`VIDEO_URL` can also be a **YouTube playlist link**, a link to one YouTube video or Short, or **several links** (separated by spaces or new lines) — a mix is fine. The videos play one after another, then from the top again. Viewers only see the picture itself, full frame: no browser, no YouTube page.
+`VIDEO_URL` can also be a **YouTube playlist link**, a link to one YouTube video or Short, or **several links** (separated by spaces or new lines) — a mix is fine. The videos play one after another **in a random order**; when all have played, they are mixed again, so no two rounds are alike and a video never plays twice in a row. `VIDEO_SHUFFLE=off` plays them in playlist order instead. Viewers only see the picture itself, full frame: no browser, no YouTube page.
 
 - The playlist must be **Public** or **Unlisted**. Private videos, live broadcasts and videos longer than 30 minutes are left out; the log says which and why.
 - YouTube videos are fetched with [yt-dlp](https://github.com/yt-dlp/yt-dlp) (installed by the `Dockerfile`), no larger than `VIDEO_HEIGHT`.
 - Every video is fitted into the same 16:9 frame. Tall videos (Shorts) get black bars at the sides.
-- The videos are joined into one file of at most `VIDEO_MAX_MB` (default 300 MB — about a quarter of an hour of busy 720p video, up to an hour of calm video). What does not fit is left out, and the log says so. While the videos are prepared the server needs about twice that much free disk space, which is why the default is small: Railway's trial plan has little. On a bigger plan raise it.
-- Preparing takes a while (very roughly a third to a half of the playing time) and uses CPU. With a Railway Volume it is only done again when the playlist changed.
+- The prepared videos may take at most `VIDEO_MAX_MB` of disk space together (default 400 MB — about 20 minutes of busy 720p video, up to an hour and more of calm video). What does not fit is left out, and the log says so. The default is small because Railway's trial plan has little disk space; on a bigger plan raise it.
+- Preparing takes a while (very roughly a third to a half of the playing time) and uses CPU. With a Railway Volume each video is prepared only once: after a deploy, or when the playlist changed, only the new videos are fetched.
 - A changed playlist is picked up at the next deploy or restart, or at once with `!video reload` (the stream pauses while the new videos are prepared).
+- `!video` says what is playing, where it comes from, and — when the backup video plays — why.
 - **YouTube refuses many hosting servers** ("sign in to confirm you're not a bot"). When no video can be fetched, the video in `VIDEO_BACKUP_URL` (default: the `V1.0.0` release video) plays instead, and the log and the alerts channel say why. The dependable alternative is to upload the video files to a GitHub release and put their links in `VIDEO_URL`.
 
-Log lines: `🎬 YouTube playlist "…": N videos`, `🎬 Video 3 of N is ready: "…"`, `🎬 ⚠️ Video 4 of N left out ("…"): reason`, `🎬 N videos prepared in …`.
+Log lines: `🎬 YouTube playlist "…": N videos`, `🎬 Video 3 of N is ready: "…"`, `🎬 ⚠️ Video 4 of N left out ("…"): reason`, `🎬 N videos prepared in …`, `🎬 Video is playing in the voice channel (N videos, shuffled)`.
 
 ## VC timer
 
@@ -162,7 +163,8 @@ To get the link: in your own server, open the channel's settings → **Integrati
 | `VIDEO` | no | `on` | Stream a real video in the voice channel. `off` keeps only the LIVE badge |
 | `VIDEO_URL` | no | the `V1.0.0` release video | What to play: a direct link to a video file, a file path inside the project, a YouTube video or playlist link — or several links separated by spaces |
 | `VIDEO_BACKUP_URL` | no | the `V1.0.0` release video | Played when nothing in `VIDEO_URL` can be used (YouTube said no). `off` = none |
-| `VIDEO_MAX_MB` | no | `300` | Several videos: how big the joined file may get. The server needs twice this much free disk space while preparing |
+| `VIDEO_SHUFFLE` | no | `on` | Several videos: a new random order every round. `off` = playlist order |
+| `VIDEO_MAX_MB` | no | `400` | Several videos: how much disk space the prepared videos may take together |
 | `VIDEO_MAX_VIDEOS` | no | `50` | Several videos: how many are used at most |
 | `VIDEO_HEIGHT` | no | `720` | Picture height in pixels (the video is never scaled up) |
 | `VIDEO_FPS` | no | `30` | Frames a second |
