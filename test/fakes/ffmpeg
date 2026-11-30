@@ -1,0 +1,8 @@
+#!/usr/bin/env node
+// Stand-in for ffmpeg in tests: notes its arguments, then writes the output file.
+const fs = require("fs");
+const args = process.argv.slice(2);
+if (args[0] === "-version") { console.log("ffmpeg version fake"); process.exit(0); }
+fs.appendFileSync(process.env.FAKE_FFMPEG_LOG, `${JSON.stringify(args)}\n`);
+if (process.env.FAKE_FFMPEG_FAIL) { console.error("clip.mp4: Invalid data found when processing input"); process.exit(1); }
+fs.writeFileSync(args[args.length - 1], Buffer.alloc(2048, 1));

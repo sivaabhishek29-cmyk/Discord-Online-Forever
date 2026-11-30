@@ -6,14 +6,12 @@ Keep your Discord profile online forever **and stay in a voice channel**.
 
 ### Railway (recommended)
 
-1. Create a new Railway project from this GitHub repo. Railway auto-detects Node via `railway.toml` in this repo:
-   - Build Command: `npm ci`
-   - Start Command: `npm start`
+1. Create a new Railway project from this GitHub repo. `railway.toml` tells Railway to build the included `Dockerfile` (Node 22 on Debian 13, with ffmpeg for the video stream) and start the app from it.
 2. In Railway → **Variables**, add:
    - `token` = your Discord user token
    - `VOICE_CHANNEL_ID` = the voice channel ID (see step 5 below)
 3. Redeploy. Check **Deployments → Logs** (not Console) — you should see `✅ Logged in as ...` and `✅ Joined #...`.
-   - Do **not** type `npm start` in the Console tab — Console is just a debug shell. The app starts automatically via the Start Command.
+   - Do **not** type `npm start` in the Console tab — Console is just a debug shell. The app starts automatically.
 
 ### Replit / local
 
@@ -55,6 +53,24 @@ After joining, the account asks Discord to mark it as streaming, which puts the 
 - `!live` shows whether the badge is on; `!live off` removes it, `!live on` asks for it again. `LIVE=off` removes the feature.
 
 Announcing a stream that carries nothing is one more automated action that Discord can notice on a user account.
+
+## Video stream
+
+The account can really stream a video in the voice channel, on a loop, so people who tap **LIVE** see it play.
+
+How it works:
+
+1. **Prepare (once).** At start the video in `VIDEO_URL` is converted with ffmpeg into a file Discord can take as it is (`VIDEO_HEIGHT`p, `VIDEO_FPS` frames a second, a keyframe every second). With a Railway Volume the file is kept in `DATA_DIR/video`, so this is not repeated on every deploy.
+2. **Stream.** Once the account is in the channel, a separate process (`video_worker.js`) opens Discord's media connection and sends that file again and again. Because the file is sent without re-encoding, this needs very little CPU.
+
+The streaming itself is done by [`@dank074/discord-video-stream`](https://github.com/Discord-RE/Discord-video-stream). It runs in its own process and is never given the account token, so a problem there cannot take the account offline.
+
+- When the stream breaks it is started again after a growing pause (15 s up to 10 min). If the media connection itself cannot be opened, the account leaves and rejoins the channel once to get fresh connection details (at most twice in a row). After six failures in a row it stops, says why in the log and the alerts channel, and the plain LIVE badge takes over. `!video on` starts over.
+- `!video` shows what it is doing; `!video off` stops it (remembered), `!video on` starts it again. `VIDEO=off` removes the feature; `!live off` also ends it.
+- Needs Node 22+, ffmpeg and a glibc-2.38+ Linux (the included `Dockerfile` provides all three). Where one is missing the log says which, and everything else keeps working.
+- Discord allows accounts without Nitro 720p at 30 frames a second; the defaults stay within that.
+
+Log lines to look for: `🎬 Video prepared in …`, `🎬 Starting the video stream…`, `🎬 Video is playing in the voice channel (on a loop)`. Problems start with `⚠️ Video:` or `❌ Video stream switched off:`.
 
 ## VC timer
 
@@ -129,6 +145,11 @@ To get the link: in your own server, open the channel's settings → **Integrati
 | `SELF_MUTE` | no | `false` | `false` = mic shown on, `true` = shown muted |
 | `SELF_DEAF` | no | `true` | `true` = shown deafened, `false` = not deafened |
 | `LIVE` | no | `on` | Show the LIVE (streaming) badge in the voice channel. `off` removes it |
+| `VIDEO` | no | `on` | Stream a real video in the voice channel. `off` keeps only the LIVE badge |
+| `VIDEO_URL` | no | the `V1.0.0` release video | Direct link to a video file (not YouTube), or a file path inside the project |
+| `VIDEO_HEIGHT` | no | `720` | Picture height in pixels (the video is never scaled up) |
+| `VIDEO_FPS` | no | `30` | Frames a second |
+| `VIDEO_BITRATE` | no | `2500` | Picture quality in kbps |
 | `LIVE_RETRY` | no | `120000` | Ms to wait before asking for the badge again when it is not showing |
 | `AUTO_REJOIN` | no | `true` | Rejoin when kicked/moved/disconnected |
 | `REJOIN_DELAY` | no | `5000` | Ms to wait before rejoining |
@@ -182,6 +203,7 @@ Send these from your own account (DM or any text channel). Only your own message
 - `!leave` — leave VC and pause auto-rejoin until next `!join`
 - `!status` — show current VC / target / connection state
 - `!vcs` — list all voice channels with IDs
+- `!video` / `!video off` / `!video on` — what the video stream is doing, stop it, start it again
 - `!live` / `!live off` / `!live on` — is the LIVE badge showing, remove it, ask for it again
 - `!timer` — time in VC for this stay and in total
 - `!reload` — read the cards' applications again (new pictures) and send the cards again
@@ -193,7 +215,8 @@ Send these from your own account (DM or any text channel). Only your own message
 
 ## Troubleshooting
 
-- `npm: command not found` on Railway — Railway didn't install Node. This repo now includes `railway.toml` (Nixpacks builder, `npm ci` build, `npm start` start) plus a `Dockerfile` (`node:20-alpine`) as fallback. Push/redeploy so Railway picks them up. In Railway → Settings → Build, make sure Builder is **Nixpacks** (or **Docker** with the included Dockerfile) and Start Command is `npm start`. Check **Deployments → Logs**, not Console.
+- `npm: command not found` on Railway — Railway didn't use the included `Dockerfile`. `railway.toml` sets the builder to **Dockerfile**; in Railway → Settings → Build make sure nothing overrides that, and leave the Start Command empty. Check **Deployments → Logs**, not Console.
+- `❌ Video stream switched off: …` — the text after the colon is the reason. `ffmpeg is not installed` / `needs Node.js 22` / `could not be loaded` mean the service was not built from the included `Dockerfile`. `Discord closed the voice media connection (code …)` and `did not answer` come from Discord's media servers; send `!video on` to try again.
 - Logs stop at `Connecting to Discord...` — wait a minute; the next lines now say why. `Discord rejected the token` means the `token` variable is wrong or expired (changing your password or logging out resets it): copy a fresh one, no quotes or spaces. `Could not get the gateway address` / repeated `Gateway error` lines mean the host can't reach Discord; it keeps retrying on its own.
 - `Not logged in yet (shard 0: ready)` — old version: the library waited for a server-sync reply Discord no longer sends. Fixed in `eris_user_patch.js`; redeploy the latest `main`.
 - Status line shows but the card doesn't — look in the logs for `👁️ Discord reports this account as`. If the card is listed there, Discord has it and the account's privacy setting is hiding it: on that account open Settings > Activity Privacy and turn on "Share your detected activities with others" (also check the same switch in the server's privacy settings). If the logs say `dropped the card`, the `APPLICATION_ID` is wrong.

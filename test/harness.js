@@ -54,6 +54,7 @@ function start(env = {}) {
     token: TOKEN,
     VOICE_CHANNEL_ID: VC,
     PRESENCE_DEBOUNCE: "20",
+    VIDEO: "off", // no video process in tests unless a test asks for it
     DATA_DIR: fs.mkdtempSync(path.join(os.tmpdir(), "harness-")),
     ...env,
   });
