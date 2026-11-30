@@ -1,0 +1,23 @@
+#!/usr/bin/env node
+// Stand-in for yt-dlp in tests: notes its arguments, then answers as told.
+//   FAKE_YTDLP_LIST=file        JSON answer to "what is behind this link" (read on every call)
+//   FAKE_YTDLP_LIST_ERROR=text  …or the error to give instead
+//   FAKE_YTDLP_BAD=id,id        downloads of these videos fail, with FAKE_YTDLP_BAD_TEXT
+//   FAKE_YTDLP_OLD=1            does not know --js-runtimes
+const fs = require("fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.FAKE_YTDLP_LOG, `${JSON.stringify(args)}\n`);
+const die = (text, code = 1) => { console.error(text); process.exit(code); };
+if (args[0] === "-U") process.exit(0);
+if (process.env.FAKE_YTDLP_OLD && args.includes("--js-runtimes")) die("Usage: yt-dlp [OPTIONS] URL\n\nyt-dlp: error: no such option: --js-runtimes", 2);
+const link = args[args.length - 1];
+if (args.includes("--dump-single-json")) {
+  if (process.env.FAKE_YTDLP_LIST_ERROR) die(`ERROR: ${process.env.FAKE_YTDLP_LIST_ERROR}`);
+  process.stdout.write(fs.readFileSync(process.env.FAKE_YTDLP_LIST, "utf8"));
+  process.exit(0);
+}
+const id = new URL(link).searchParams.get("v");
+if ((process.env.FAKE_YTDLP_BAD || "").split(",").includes(id)) die(`ERROR: [youtube] ${id}: ${process.env.FAKE_YTDLP_BAD_TEXT || "Video unavailable"}`);
+const out = args[args.indexOf("-o") + 1];
+fs.writeFileSync(out.replace("%(ext)s", "f137.mp4.part"), "half a download, left behind");
+fs.writeFileSync(out.replace("%(ext)s", "mkv"), `video ${id}`);

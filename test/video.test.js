@@ -56,7 +56,8 @@ h.finish("VIDEO TEST", async () => {
   // The file is prepared straight away, before the account is even online.
   await h.until(() => logged("🎬 Video prepared in 2s (3 MB)"), "video prepared at start");
   const prep = seen().find((e) => e.got === "prepare");
-  assert.strictEqual(prep.job.source, "https://example.test/clip.mp4");
+  assert.deepStrictEqual(prep.job.sources, ["https://example.test/clip.mp4"]);
+  assert(/^https:\/\/github\.com\/.+\.mp4$/.test(prep.job.backup), "the built-in video is the backup");
   assert.deepStrictEqual([prep.job.height, prep.job.fps, prep.job.bitrate], [720, 30, 2500]);
   assert.deepStrictEqual(prep.secrets, [], "the video process is not given the token or the alerts link");
 
